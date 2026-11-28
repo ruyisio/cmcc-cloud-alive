@@ -50,6 +50,7 @@ from cmcc_cloud_alive.webui.handlers import (
     profiles_select_desktop,
     profiles_start_job,
     profiles_stop_job,
+    resume_persisted_keepalive_jobs,
     system_info,
 )
 # ensure ORCH loaded at import
@@ -113,10 +114,18 @@ if _STATIC_DIR.is_dir():
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
     """Bind the running ASGI loop so ORCH._emit can wake SSE consumers from
-    worker threads via call_soon_threadsafe (otherwise events lag ~15s)."""
+    worker threads via call_soon_threadsafe (otherwise events lag ~15s), and
+    auto-resume profiles that had keepalive enabled before restart."""
     if hasattr(ORCH, "bind_loop"):
         ORCH.bind_loop(asyncio.get_running_loop())
-    yield
+    resume_task = asyncio.create_task(resume_persisted_keepalive_jobs())
+    try:
+        yield
+    finally:
+        if not resume_task.done():
+            resume_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await resume_task
 
 
 app = Starlette(

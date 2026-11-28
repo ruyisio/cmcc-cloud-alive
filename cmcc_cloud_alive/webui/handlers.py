@@ -259,6 +259,12 @@ def _public_profile(profile_id: str, state: Dict[str, Any], path: Path) -> Dict[
         "loginMode": state.get("loginMode") or ("sub" if state.get("isSubAccount") else "main"),
         "clientProfile": _normalize_client_profile(state.get("clientProfile"), default="linux"),
         "draft": bool(state.get("draft")),
+        "autoKeepalive": bool(state.get("autoKeepalive")),
+        "lastJobConfig": (
+            dict(state["lastJobConfig"])
+            if isinstance(state.get("lastJobConfig"), dict)
+            else None
+        ),
         "jobStatus": job_status,
         "jobId": st.get("jobId"),
         "statePath": str(path),
@@ -1062,6 +1068,154 @@ def resolve_user_protocol(body_protocol=None, state=None, fallback="ZTE"):
     return str(fallback or "ZTE").upper()
 
 
+def _is_continuous_keepalive(mode: str, timing: Dict[str, Any]) -> bool:
+    """Return True when a job represents ongoing keepalive (should auto-resume after restart)."""
+    m = str(mode or "live").strip().lower()
+    if m in ("once", "single"):
+        return False
+    try:
+        dur = int(timing.get("durationSec") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    return dur == 0
+
+
+def _build_persisted_job_config(mode: str, protocol: str, timing: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "mode": str(mode or "live"),
+        "protocol": str(protocol or "ZTE").upper(),
+        "intervalSec": int(timing.get("intervalSec") or 300),
+        "trafficSec": int(timing.get("trafficSec") or 60),
+        "durationSec": int(timing.get("durationSec") or 0),
+    }
+
+
+def _persist_keepalive_state(
+    path: Path, enabled: bool, job_config: Optional[Dict[str, Any]] = None
+) -> None:
+    """Persist whether keepalive is enabled for a profile card so restarts restore only active ones."""
+    if not path.is_file():
+        return
+    state = _read_state(path)
+    if not isinstance(state, dict):
+        return
+    changed = bool(state.get("autoKeepalive")) != bool(enabled)
+    state["autoKeepalive"] = bool(enabled)
+    if enabled and isinstance(job_config, dict):
+        if state.get("lastJobConfig") != job_config:
+            state["lastJobConfig"] = dict(job_config)
+            changed = True
+    if changed:
+        state["updatedAt"] = _now_iso()
+        _write_state(path, state)
+
+
+async def resume_persisted_keepalive_jobs() -> Dict[str, Any]:
+    """Auto-resume profiles that had keepalive enabled (autoKeepalive=True) before restart."""
+    flag = str(os.environ.get("CMCC_AUTO_RESUME_KEEPALIVE", "1")).strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return {"ok": True, "enabled": False, "resumed": [], "skipped": [], "errors": []}
+
+    try:
+        delay = max(0.0, float(os.environ.get("CMCC_AUTO_RESUME_DELAY_SEC", "2.0")))
+    except (TypeError, ValueError):
+        delay = 2.0
+    try:
+        stagger = max(0.0, float(os.environ.get("CMCC_AUTO_RESUME_STAGGER_SEC", "2.0")))
+    except (TypeError, ValueError):
+        stagger = 2.0
+
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+    resumed: List[str] = []
+    skipped: List[str] = []
+    errors: List[Dict[str, str]] = []
+
+    def _glog(msg: str, level: str = "info") -> None:
+        if hasattr(ORCH, "append_global_log"):
+            try:
+                ORCH.append_global_log(f"[auto-resume] {msg}", level=level)
+            except Exception:
+                pass
+
+    for p in sorted(profiles_dir().glob("*.json")):
+        if _is_shared_account_file(p):
+            continue
+        pid = p.stem
+        state = _read_state(p)
+        if not isinstance(state, dict):
+            continue
+        if state.get("draft") or state.get("autoKeepalive") is not True:
+            continue
+
+        cur_status = (ORCH.get_status(pid) if hasattr(ORCH, "get_status") else {}).get("status")
+        if cur_status == "running":
+            skipped.append(pid)
+            continue
+
+        hydrated = _hydrate_profile_from_shared(state)
+        cfg = state.get("lastJobConfig") if isinstance(state.get("lastJobConfig"), dict) else {}
+        mode = str(cfg.get("mode") or "live")
+        protocol = resolve_user_protocol(cfg.get("protocol"), hydrated)
+        try:
+            timing = parse_job_timing_fields(
+                {
+                    "mode": mode,
+                    "intervalSec": cfg.get("intervalSec"),
+                    "trafficSec": cfg.get("trafficSec"),
+                    "durationSec": cfg.get("durationSec"),
+                }
+            )
+        except ValueError:
+            timing = parse_job_timing_fields({"mode": mode})
+
+        usid = _card_user_service_id(hydrated)
+        if mode.lower() not in ("dry-run", "dryrun") and not usid:
+            skipped.append(pid)
+            _glog(f"跳过 {pid}：缺少云电脑 userServiceId", level="warn")
+            continue
+
+        live_path = _resolve_live_state_path(p, hydrated)
+        try:
+            try:
+                await asyncio.to_thread(
+                    ORCH.start_job,
+                    pid,
+                    live_path,
+                    protocol=protocol,
+                    mode=mode,
+                    extra_args=timing["extraArgs"],
+                    interval_sec=timing["intervalSec"],
+                    traffic_sec=timing["trafficSec"],
+                    duration_sec=timing["durationSec"],
+                    user_service_id=str(usid) if usid else None,
+                )
+            except TypeError:
+                await asyncio.to_thread(
+                    ORCH.start_job,
+                    pid,
+                    live_path,
+                    protocol=protocol,
+                    mode=mode,
+                    extra_args=timing["extraArgs"],
+                )
+            resumed.append(pid)
+            display = str(state.get("displayName") or pid)
+            _glog(
+                f"已自动恢复保活：{display} ({pid}) "
+                f"[协议={protocol}, 间隔={max(1, int(timing['intervalSec']) // 60)}m, 流量={timing['trafficSec']}s]"
+            )
+        except Exception as e:
+            errors.append({"profileId": pid, "error": str(e)})
+            _glog(f"自动恢复 {pid} 失败：{e}", level="warn")
+
+        if stagger > 0:
+            await asyncio.sleep(stagger)
+
+    return {"ok": True, "enabled": True, "resumed": resumed, "skipped": skipped, "errors": errors}
+
+
 async def profiles_start_job(request: Request) -> JSONResponse:
     pid = request.path_params["profile_id"]
     path = _profile_path(pid)
@@ -1153,6 +1307,8 @@ async def profiles_start_job(request: Request) -> JSONResponse:
             return api_error("VALIDATION", str(e))
         except ValueError as e:
             return api_error("VALIDATION", str(e))
+        if _is_continuous_keepalive(mode, timing):
+            _persist_keepalive_state(path, True, _build_persisted_job_config(mode, protocol, timing))
         return JSONResponse({"ok": True, "job": job}, status_code=202)
     except RuntimeError as e:
         if str(e) == "PROFILE_IN_USE":
@@ -1166,6 +1322,8 @@ async def profiles_start_job(request: Request) -> JSONResponse:
         return api_error("VALIDATION", str(e))
     except ValueError as e:
         return api_error("VALIDATION", str(e))
+    if _is_continuous_keepalive(mode, timing):
+        _persist_keepalive_state(path, True, _build_persisted_job_config(mode, protocol, timing))
     return JSONResponse({"ok": True, "job": job}, status_code=202)
 
 
@@ -1179,7 +1337,9 @@ async def profiles_stop_job(request: Request) -> JSONResponse:
         # ASGI loop so other cards' SSE/polling don't freeze during a slow stop.
         job = await asyncio.to_thread(ORCH.stop_job, pid)
     except KeyError:
+        _persist_keepalive_state(path, False)
         return api_error("NOT_FOUND", "no job for profile", 404)
+    _persist_keepalive_state(path, False)
     return JSONResponse({"ok": True, "job": job})
 
 
@@ -1541,6 +1701,8 @@ async def jobs_create(request: Request) -> JSONResponse:
             return api_error("VALIDATION", str(e))
         except ValueError as e:
             return api_error("VALIDATION", str(e))
+        if _is_continuous_keepalive(mode, timing):
+            _persist_keepalive_state(path, True, _build_persisted_job_config(mode, protocol, timing))
         return JSONResponse({"ok": True, "job": job}, status_code=202)
     except RuntimeError as e:
         if str(e) == "PROFILE_IN_USE":
@@ -1554,6 +1716,8 @@ async def jobs_create(request: Request) -> JSONResponse:
         return api_error("VALIDATION", str(e))
     except ValueError as e:
         return api_error("VALIDATION", str(e))
+    if _is_continuous_keepalive(mode, timing):
+        _persist_keepalive_state(path, True, _build_persisted_job_config(mode, protocol, timing))
     return JSONResponse({"ok": True, "job": job}, status_code=202)
 
 
@@ -1584,6 +1748,7 @@ async def jobs_stop(request: Request) -> JSONResponse:
         stopped = await asyncio.to_thread(ORCH.stop_job, pid)
     except KeyError:
         return api_error("NOT_FOUND", "job already gone", 404)
+    _persist_keepalive_state(_profile_path(str(pid)), False)
     return JSONResponse({"ok": True, "job": stopped})
 
 

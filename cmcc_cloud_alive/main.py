@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -1724,6 +1725,7 @@ def _run_zte_keepalive(args, auth, route, vm_id, report, started):
             report["keepalive"] = counters
             report["nextStep"] = "session completed; inspect counters"
         except Exception as exc:  # noqa: BLE001 - surface CAG/mux/raw failure
+            report["ok"] = False
             report["stage"] = "zte-keepalive-failed"
             report["error"] = "%s: %s" % (type(exc).__name__, exc)
             report["nextStep"] = ("inspect CAG/mux/raw stage; ensure "
@@ -3305,50 +3307,102 @@ def _simple_run_keepalive(target, state_path, protocol, interval_minutes, traffi
                     f"protocol={protocol} duration={traffic_seconds}s",
                     flush=True,
                 )
-                if protocol == "SCG":
+                try:
+                    round_max_retries = max(
+                        0, int(os.environ.get("CMCC_ROUND_MAX_RETRIES", "3"))
+                    )
+                except (TypeError, ValueError):
+                    round_max_retries = 3
+                try:
+                    round_retry_delay = max(
+                        1, int(os.environ.get("CMCC_ROUND_RETRY_DELAY_SEC", "15"))
+                    )
+                except (TypeError, ValueError):
+                    round_retry_delay = 15
+
+                proto_desc = (
+                    "手选SCG，调用纯Python SCG协议"
+                    if protocol == "SCG"
+                    else "手选ZTE，调用长测同款CAG/mux/raw-SPICE"
+                )
+                print(
+                    f"[{core.short_time()}] 第{round_no}轮{protocol}保活：{proto_desc} "
+                    f"duration={traffic_seconds}s userServiceId={target}",
+                    flush=True,
+                )
+                product_report = _simple_forced_keepalive(
+                    target, state_path, protocol, traffic_seconds
+                ) or {}
+
+                def _round_succeeded(rep):
+                    if not isinstance(rep, dict) or not rep.get("ok"):
+                        return False
+                    st = str(rep.get("stage") or "").strip().lower()
+                    if st.endswith("failed") or "fail" in st:
+                        return False
+                    if rep.get("error"):
+                        return False
+                    return True
+
+                round_ok = _round_succeeded(product_report)
+                attempt = 0
+                while not round_ok and attempt < round_max_retries:
+                    attempt += 1
+                    wait_s = min(interval_seconds, round_retry_delay * attempt, 60)
                     print(
-                        f"[{core.short_time()}] 第{round_no}轮SCG保活：手选SCG，调用纯Python SCG协议 "
-                        f"duration={traffic_seconds}s userServiceId={target}",
+                        f"[{core.short_time()}] 第{round_no}轮{protocol}保活失败 "
+                        f"kind={product_report.get('kind')} ok={product_report.get('ok')} "
+                        f"stage={product_report.get('stage')} "
+                        f"duration={product_report.get('duration')}s "
+                        f"error={product_report.get('error') or '-'}；"
+                        f"{wait_s}s 后进行第 {attempt}/{round_max_retries} 次重试……",
                         flush=True,
                     )
+                    time.sleep(wait_s)
+                    started = time.time()
                     product_report = _simple_forced_keepalive(
-                        target, state_path, "SCG", traffic_seconds
+                        target, state_path, protocol, traffic_seconds
                     ) or {}
+                    round_ok = _round_succeeded(product_report)
+
+                if round_ok:
+                    suffix = f"（第{attempt}次重试成功）" if attempt > 0 else ""
                     print(
-                        f"[{core.short_time()}] 第{round_no}轮SCG保活完成 "
+                        f"[{core.short_time()}] 第{round_no}轮{protocol}保活完成{suffix} "
                         f"kind={product_report.get('kind')} ok={product_report.get('ok')} "
                         f"stage={product_report.get('stage')} "
                         f"duration={product_report.get('duration')}s",
                         flush=True,
                     )
                 else:
-                    # ZTE must use the same keepalive path that passed the long-test:
-                    # _run_zte_keepalive -> CAG/mux/raw-SPICE session.  Do NOT call
-                    # cmd_product_keepalive here: that command auto-classifies firmAuth
-                    # and would switch to SCG when scAuthCode is present, violating the
-                    # customer's explicit menu choice.
                     print(
-                        f"[{core.short_time()}] 第{round_no}轮ZTE保活：手选ZTE，调用长测同款CAG/mux/raw-SPICE "
-                        f"duration={traffic_seconds}s userServiceId={target}",
-                        flush=True,
-                    )
-                    product_report = _simple_forced_keepalive(
-                        target, state_path, "ZTE", traffic_seconds
-                    ) or {}
-                    print(
-                        f"[{core.short_time()}] 第{round_no}轮ZTE保活完成 "
+                        f"[{core.short_time()}] 第{round_no}轮{protocol}保活失败（已重试{attempt}次） "
                         f"kind={product_report.get('kind')} ok={product_report.get('ok')} "
                         f"stage={product_report.get('stage')} "
-                        f"duration={product_report.get('duration')}s",
+                        f"duration={product_report.get('duration')}s "
+                        f"error={product_report.get('error') or '-'}",
                         flush=True,
                     )
                 _simple_status_tick(target, state_path)
                 if str(mode) == "1":
                     print(f"[{core.short_time()}] 保活结束", flush=True)
-                    print("单次保活任务已完成", flush=True)
+                    print(
+                        "单次保活任务已完成" if round_ok else "单次保活任务失败（已重试仍未成功）",
+                        flush=True,
+                    )
                     return
-                while time.time() - started < interval_seconds:
-                    remain = interval_seconds - (time.time() - started)
+                wait_window = (
+                    interval_seconds
+                    if round_ok
+                    else min(interval_seconds, max(30, transient_backoff_seconds))
+                )
+                if not round_ok:
+                    print(
+                        f"[{core.short_time()}] 本轮未保活成功，缩短等待为 {wait_window}s 后进入下一轮",
+                        flush=True,
+                    )
+                while time.time() - started < wait_window:
+                    remain = wait_window - (time.time() - started)
                     time.sleep(min(60, max(1, int(remain))))
                     if time.time() - last_status >= 60:
                         _simple_status_tick(target, state_path)
